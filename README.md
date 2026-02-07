@@ -2,6 +2,11 @@
 
 This helper script applies a Gaussian blur followed by thresholding to `Arm*.fits` images, then skeletonizes the contour mask and saves previews.
 
+## Sample data
+
+This repo includes a small sample dataset in `test_data/` so you can run the script without additional downloads.
+Generated outputs go to `skeletons/` and are ignored by git.
+
 ## Install
 
 ### Using uv (recommended)
@@ -21,13 +26,13 @@ pip install -r requirements.txt
 
 ## Usage
 
-- Input directory: `outputs_1_1fc3b859/outputs_arms/1/arms`
+- Input directory: `test_data/outputs_arms/1/arms`
 - Outputs are written to `<repo_root>/skeletons` by default.
 
 ### Run
 
 ```bash
-python arm_skeletonize.py /Users/atezbas/Desktop/projects/skeletonize/outputs_1_1fc3b859/outputs_arms/1/arms
+python arm_skeletonize.py /Users/atezbas/Desktop/projects/skeletonize/test_data/outputs_arms/1/arms
 ```
 
 ### Run with custom parameters
