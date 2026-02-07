@@ -11,18 +11,21 @@ from astropy.io import fits
 import cv2
 import matplotlib
 from skimage.morphology import skeletonize
+from loguru import logger
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
 def load_fits(path: Path) -> np.ndarray:
+    logger.debug("Loading FITS: {}", path)
     data = fits.getdata(path)
     if data is None:
         raise ValueError(f"No data in FITS: {path}")
-    if data.ndim > 2:
-        data = data[0]
-    return np.asarray(data, dtype=np.float32)
+    data_array = np.asarray(data)
+    if data_array.ndim > 2:
+        data_array = data_array[0]
+    return np.asarray(data_array, dtype=np.float32)
 
 
 def scale_to_uint8(img: np.ndarray) -> np.ndarray:
@@ -33,10 +36,13 @@ def scale_to_uint8(img: np.ndarray) -> np.ndarray:
     return (scaled * 255).astype(np.uint8)
 
 
-def thicken_whiten(img: np.ndarray, blur: int = 25, thresh: int = 50) -> np.ndarray:
+def thicken_whiten(img: np.ndarray, blur: int = 11, thresh: int = 8) -> np.ndarray:
     if blur % 2 == 0:
         blur += 1
     thick = cv2.GaussianBlur(img, (blur, blur), 0)
+    # cv2.imshow("thick", thick)
+    # cv2.waitKey(0)
+    # cv2.destroyAllWindows()
     _, thick_white = cv2.threshold(thick, thresh, 255, cv2.THRESH_BINARY)
     return thick_white
 
@@ -100,19 +106,85 @@ def skeleton_stats(skeleton_u8: np.ndarray) -> tuple[int, int, int]:
     return components, endpoints, branches
 
 
-def process_file(path: Path, output_dir: Path, blur: int, thresh: int) -> None:
+def is_single_line(components: int, endpoints: int, branches: int) -> bool:
+    return components == 1 and branches == 0 and endpoints >= 2
+
+
+def find_blur(raw_u8: np.ndarray, thresh: int, start: int, step: int, max_blur: int) -> tuple[int, np.ndarray, tuple[int, int, int], bool]:
+    last = None
+    for blur in range(start, max_blur + 1, step):
+        contour = thicken_whiten(raw_u8, blur=blur, thresh=thresh)
+        skeleton = skeletonize_mask(contour)
+        stats = skeleton_stats(skeleton)
+        last = (blur, contour, skeleton, stats)
+        status = "single" if is_single_line(*stats) else "not-single"
+        logger.info(
+            "Iter blur={} comps={} endpoints={} branches={} status={}",
+            blur,
+            stats[0],
+            stats[1],
+            stats[2],
+            status,
+        )
+        if status == "single":
+            logger.info("Found single-line skeleton at blur={}", blur)
+            return blur, contour, stats, True
+    if last is None:
+        raise ValueError("No blur iterations were performed.")
+    blur, contour, skeleton, stats = last
+    return blur, contour, stats, False
+
+
+def process_file(
+    path: Path,
+    output_dir: Path,
+    blur: int,
+    thresh: int,
+    iterative: bool,
+    iter_start: int,
+    iter_step: int,
+    iter_max: int,
+) -> None:
     raw = load_fits(path)
+    logger.info("Processing {}", path.name)
     raw_u8 = scale_to_uint8(raw)
-    contour = thicken_whiten(raw_u8, blur=blur, thresh=thresh)
-    skeleton = skeletonize_mask(contour)
-    components, endpoints, branches = skeleton_stats(skeleton)
+    if iterative:
+        logger.info("Iterative blur search: start={} step={} max={} thresh={}", iter_start, iter_step, iter_max, thresh)
+        blur_used, contour, (components, endpoints, branches), matched = find_blur(
+            raw_u8,
+            thresh,
+            start=iter_start,
+            step=iter_step,
+            max_blur=iter_max,
+        )
+        skeleton = skeletonize_mask(contour)
+    else:
+        logger.info("Single blur mode: blur={} thresh={}", blur, thresh)
+        blur_used = blur
+        contour = thicken_whiten(raw_u8, blur=blur_used, thresh=thresh)
+        skeleton = skeletonize_mask(contour)
+        components, endpoints, branches = skeleton_stats(skeleton)
+        matched = is_single_line(components, endpoints, branches)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     triptych_png = output_dir / f"{path.stem}_triptych.png"
     skeleton_fits = output_dir / f"{path.stem}_skeleton.fits"
 
     fits.writeto(skeleton_fits, skeleton.astype(np.uint8), overwrite=True)
-    title = f"{path.stem} | comps={components} endpoints={endpoints} branches={branches}"
+    logger.info(
+        "Output {} blur={} comps={} endpoints={} branches={} status={}",
+        path.stem,
+        blur_used,
+        components,
+        endpoints,
+        branches,
+        "single" if matched else "not-single",
+    )
+    status = "single" if matched else "not-single"
+    title = (
+        f"{path.stem} | blur={blur_used} | comps={components} endpoints={endpoints} "
+        f"branches={branches} | {status}"
+    )
     save_triptych(raw_u8, contour, skeleton, triptych_png, title=title)
 
 
@@ -130,9 +202,21 @@ def main() -> None:
         help="Directory to write outputs (default: <repo_root>/skeletons)",
     )
     parser.add_argument("--blur", type=int, default=51, help="Gaussian blur kernel size (odd).")
-    parser.add_argument("--thresh", type=int, default=3, help="Threshold value.")
+    parser.add_argument("--thresh", type=int, default=8, help="Threshold value.")
+    parser.add_argument(
+        "--no-iterative",
+        action="store_true",
+        help="Disable iterative blur search (use --blur directly).",
+    )
+    parser.add_argument("--iter-start", type=int, default=11, help="Iterative blur start value.")
+    parser.add_argument("--iter-step", type=int, default=10, help="Iterative blur step size.")
+    parser.add_argument("--iter-max", type=int, default=151, help="Iterative blur max value.")
+    parser.add_argument("--log-level", type=str, default="INFO", help="Log level (DEBUG, INFO, WARNING, ERROR).")
 
     args = parser.parse_args()
+    logger.remove()
+    logger.add(lambda msg: print(msg, end=""), level=args.log_level.upper())
+
     input_dir: Path = args.input_dir
     repo_root = Path(__file__).resolve().parent
     output_dir: Path = args.output_dir or (repo_root / "skeletons")
@@ -141,8 +225,19 @@ def main() -> None:
     if not files:
         raise SystemExit(f"No Arm*.fits found in {input_dir}")
 
+    logger.info("Found {} FITS files", len(files))
+
     for file_path in files:
-        process_file(file_path, output_dir, blur=args.blur, thresh=args.thresh)
+        process_file(
+            file_path,
+            output_dir,
+            blur=args.blur,
+            thresh=args.thresh,
+            iterative=not args.no_iterative,
+            iter_start=args.iter_start,
+            iter_step=args.iter_step,
+            iter_max=args.iter_max,
+        )
 
 
 if __name__ == "__main__":
